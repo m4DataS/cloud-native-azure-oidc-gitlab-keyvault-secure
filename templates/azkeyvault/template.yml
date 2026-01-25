@@ -1,0 +1,166 @@
+spec:
+  inputs:
+    image:
+      default: debian:stable-slim
+    stage:
+      default: prepare
+    keyvault_name:
+      description: "Azure Key Vault name"
+      default: ""
+    action_type:
+      description: "Action to perform: create | update | remove"
+      default: ""
+    level:
+      description: "Where to perform the action: 'projects' variables | 'groups' variable | 'Admin' (not available!). By default set to 'projects'"
+      default: projects
+    kv_list:
+      description: "List of variables to sync; format: Name;Description;Protected;Masked;Masked_and_Hidden;Raw;Variable_type"
+      default: ""
+
+---
+azkeyvault_gitlab_sync:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: https://gitlab.com
+  before_script:
+    - set -e
+
+    # Install dependencies
+    - apt-get update
+    - apt-get install -y curl jq bash unzip python3 python3-pip git
+
+    # Install Azure CLI
+    - curl -sL https://aka.ms/InstallAzureCLIDeb -o install_az.sh
+    - bash install_az.sh
+    - az version
+
+    # OIDC login
+    - echo "Logging into Azure with OIDC..."
+    - az login --service-principal -u "$AZURE_CLIENT_ID" -t "$AZURE_TENANT_ID" --federated-token "$GITLAB_OIDC_TOKEN"
+  script:
+    - |
+      # Validate input
+      if [ -z "$[[ inputs.kv_list ]]" ]; then
+        echo "❌ kv_list is empty"
+        exit 1
+      fi
+
+      echo "Starting GitLab CI variable sync with Azure Key Vault..."
+
+      while IFS=";" read -r NAME DESCRIPTION PROTECTED MASKED MASKED_AND_HIDDEN RAW VARIABLE_TYPE; do
+        # Skip empty lines
+        if [ -z "$NAME" ]; then continue; fi
+
+        # Default GitLab variable key: uppercase + '-' → '_'
+        VAR_KEY="${NAME^^}"
+        VAR_KEY="${VAR_KEY//-/_}"
+
+        # Optional fields defaults
+        DESCRIPTION=${DESCRIPTION:-""}
+        PROTECTED=${PROTECTED:-false}
+        MASKED=${MASKED:-false}
+        MASKED_AND_HIDDEN=${MASKED_AND_HIDDEN:-true}
+        RAW=${RAW:-true}
+        VARIABLE_TYPE=${VARIABLE_TYPE:-"env_var"}
+
+        # Enforce level among [project,group]
+        if [[ "$[[ inputs.level ]]" != "projects" && "$[[ inputs.level ]]" != "groups" ]]; then
+          echo "❌ Invalid level: $[[ inputs.level ]]"
+          exit 1
+        fi
+
+        # Define TARGET_ID according to the level
+        if [ "$[[ inputs.level ]]" = "projects" ]; then
+          TARGET_ID="$CI_PROJECT_ID"
+        else
+          TARGET_ID="$CI_GROUP_ID"
+        fi
+
+        # Enforce "most restrictive wins" : both can't be true
+        # if variable_type = "env_var" Masked_and_hidden value will be silented by Gitlab API
+        if [ "$MASKED" = "true" ] && [ "$MASKED_AND_HIDDEN" = "true" ]; then
+          MASKED="false"
+          MASKED_AND_HIDDEN="true"
+        fi
+
+        if [ "$VARIABLE_TYPE" = "env_var" ]; then
+          FORM_MASKED="--form masked=$MASKED --form masked_and_hidden=$MASKED_AND_HIDDEN"
+        else
+          FORM_MASKED=""
+        fi
+
+        echo "Processing: $NAME -> $VAR_KEY"
+
+        # Fetch secret for create/update
+        if [ "$[[ inputs.action_type ]]" != "remove" ]; then
+          SECRET_VALUE=$(az keyvault secret show \
+            --vault-name "$[[ inputs.keyvault_name ]]" \
+            --name "$NAME" \
+            --query value -o tsv) || { echo "❌ Failed to fetch $NAME from Key Vault"; exit 1; }
+        fi
+
+        # Call GitLab API
+        case "$[[ inputs.action_type ]]" in
+          create)
+            echo "Creating $VAR_KEY..."
+            curl --silent --show-error --fail --request POST \
+              --header "PRIVATE-TOKEN: $PRIVATE_TOKEN" \
+              --form "key=$VAR_KEY" \
+              --form "value=$SECRET_VALUE" \
+              --form "protected=$PROTECTED" \
+              $FORM_MASKED \
+              --form "raw=$RAW" \
+              --form "variable_type=$VARIABLE_TYPE" \
+              --form "description=$DESCRIPTION" \
+              "https://gitlab.com/api/v4/projects/$TARGET_ID/variables"
+            ;;
+
+          # update) # variable_type & environment_scope & masked_and_hidden modifications aren't allowed during an update
+          #   echo "Updating $VAR_KEY..."
+          #   curl --show-error --fail --request PUT \
+          #     --header "PRIVATE-TOKEN: $PRIVATE_TOKEN" \
+          #     --form "value=$SECRET_VALUE" \
+          #     --form "protected=$PROTECTED" \
+          #     --form "masked=$MASKED" \
+          #     --form "raw=$RAW" \
+          #     --form "description=$DESCRIPTION" \
+          #     "https://gitlab.com/api/v4/projects/$TARGET_ID/variables/$VAR_KEY"
+          #   ;;
+          update)
+            echo "Recreating $VAR_KEY..."
+            # 1. Delete variable if it exists (ignore failure)
+            curl --silent --show-error --fail --request DELETE \
+              --header "PRIVATE-TOKEN: $PRIVATE_TOKEN" \
+              "https://gitlab.com/api/v4/projects/$TARGET_ID/variables/$VAR_KEY" \
+            || true
+            # 2. Recreate variable with desired policy
+            curl --silent --show-error --fail --request POST \
+              --header "PRIVATE-TOKEN: $PRIVATE_TOKEN" \
+              --form "key=$VAR_KEY" \
+              --form "value=$SECRET_VALUE" \
+              --form "protected=$PROTECTED" \
+              $FORM_MASKED \
+              --form "raw=$RAW" \
+              --form "variable_type=$VARIABLE_TYPE" \
+              --form "description=$DESCRIPTION" \
+              "https://gitlab.com/api/v4/projects/$TARGET_ID/variables"
+            ;;
+
+          remove)
+            echo "Removing $VAR_KEY..."
+            curl --silent --show-error --fail --request DELETE \
+              --header "PRIVATE-TOKEN: $PRIVATE_TOKEN" \
+              "https://gitlab.com/api/v4/projects/$TARGET_ID/variables/$VAR_KEY"
+            ;;
+          *)
+            echo "❌ Invalid action_type: $[[ inputs.action_type ]]"
+            exit 1
+            ;;
+        esac
+
+      done <<< "$[[ inputs.kv_list ]]"
+      printf "\n"
+      echo "✅ GitLab CI variables synchronized with Azure Key Vault."
+    - echo $DATABRICKS_HOST

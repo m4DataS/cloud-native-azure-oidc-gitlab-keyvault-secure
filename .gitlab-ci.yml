@@ -1,4 +1,9 @@
-stages: [.pre, prepare, test]
+stages:
+  - .pre
+  - prepare
+  - use
+  - release
+
 default:
   image: mcr.microsoft.com/azure-cli:latest
 
@@ -6,85 +11,75 @@ variables:
   AZURE_CLIENT_ID: $TF_VAR_CLIENT_ID_OIDC_MA
   AZURE_TENANT_ID: $TF_VAR_TENANT_ID_MA
 
-.azure_oidc_login:
+
+#####################
+
+dbks_from_keyvault:
+  stage: prepare
+  image: debian:stable-slim
   id_tokens:
     GITLAB_OIDC_TOKEN:
       aud: https://gitlab.com
   before_script:
-    - echo "Logging to Azure using OIDC..."
+    # Install dependencies for Azure CLI and Databricks CLI
+    - apt-get update && apt-get install -y curl unzip python3 python3-pip bash git
+    # Install Azure CLI
+    - curl -sL https://aka.ms/InstallAzureCLIDeb | bash
+    - az version
+    # Install Databricks CLI
+    - curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sh
+    - databricks version
+    # Login to Azure via OIDC (reuse your .azure_oidc_login steps)
     - az login --service-principal -u $AZURE_CLIENT_ID -t $AZURE_TENANT_ID --federated-token $GITLAB_OIDC_TOKEN
-    - az account show
-
-auth:
-  stage: .pre
-  extends: .azure_oidc_login
   script:
-    - echo "Azure login OK"
+    # Fetch Databricks token from Key Vault # Databricks connexion
+    - export DATABRICKS_TOKEN=$(az keyvault secret show --vault-name testkeyvault4tf --name databricks-token --query value -o tsv)
+    - export DATABRICKS_HOST=$(az keyvault secret show --vault-name testkeyvault4tf --name databricks-host --query value -o tsv)
+    - databricks workspace list /
 
-keyvault_connexion:
-  stage: test
-  extends: .azure_oidc_login
-  script:
-    - echo "Reading secret from Key Vault..."
-    - az keyvault secret show --vault-name testkeyvault4tf --name test-secret-gitlab --query value -o tsv
 
-fetch_secrets:
-  stage: prepare
-  extends: .azure_oidc_login
-  variables:
-    KEYVAULT_NAME: testkeyvault4tf
-    KV_SECRETS: |
-      databricks-token:DATABRICKS_TOKEN
-      snowflake-password:SNOWFLAKE_PASSWORD
-      storage-account-key:STORAGE_ACCOUNT_KEY
-  script:
-    - echo "Fetching secrets from Azure Key Vault into dotenv artifact..."
-
-    # Reset env file
-    - rm -f secrets.env
-    - touch secrets.env
-
-    # Loop over mapping list
-    - |
-      set -e
-
-      while read -r LINE; do
-        # Skip empty lines
-        if [ -z "$LINE" ]; then
-          continue
-        fi
-
-        KV_NAME=$(echo "$LINE" | cut -d':' -f1)
-        ENV_NAME=$(echo "$LINE" | cut -d':' -f2)
-
-        if [ -z "$KV_NAME" ] || [ -z "$ENV_NAME" ]; then
-          echo "Invalid KV_SECRETS line: $LINE"
-          exit 1
-        fi
-
-        echo "Loading secret: $KV_NAME -> $ENV_NAME"
-
-        SECRET_VALUE=$(az keyvault secret show \
-          --vault-name "$KEYVAULT_NAME" \
-          --name "$KV_NAME" \
-          --query value -o tsv)
-
-        # Write to dotenv file (DO NOT print value)
-        echo "$ENV_NAME=$SECRET_VALUE" >> secrets.env
-
-      done <<< "$KV_SECRETS"
-
-    - echo "All secrets successfully loaded."
-
-  artifacts:
-    reports:
-      dotenv: secrets.env
-
-after_keyvault_fetching:
-  stage: test
+dbks_from_cicdvariables:
+  stage: use
+  image: debian:stable-slim
   needs:
-    - job: fetch_secrets
-      artifacts: true
+    - azkeyvault_gitlab_sync
+  before_script:
+    # Install dependencies for Azure CLI and Databricks CLI
+    - apt-get update && apt-get install -y curl unzip python3 python3-pip bash git
+    # Install Azure CLI
+    - curl -sL https://aka.ms/InstallAzureCLIDeb | bash
+    - az version
+    # Install Databricks CLI
+    - curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sh
+    - databricks version
   script:
-    - echo "Secrets are now available as env vars"
-    - echo "$STORAGE_ACCOUNT_KEY"
+    # Fetch Databricks token from Key Vault # Databricks connexion
+    - echo "Use the host and token saved by azkeyvault_gitlab_sync job"
+    - databricks workspace list /
+
+
+###############
+
+include:
+  # $CI_SERVER_FQDN/$CI_PROJECT_PATH/component-1@$CI_COMMIT_SHA
+  - component: $CI_SERVER_FQDN/$CI_PROJECT_PATH/azkeyvault@main
+    inputs:
+      image: debian:stable-slim
+      stage: prepare
+      keyvault_name: testkeyvault4tf
+      action_type: create
+      # level: group
+      kv_list: |
+        databricks-token;;;;;;;
+        databricks-host;;;;;;;
+
+
+create-release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  script: echo "Creating release $CI_COMMIT_TAG"
+  rules:
+    - if: $CI_COMMIT_TAG
+  release:
+    tag_name: $CI_COMMIT_TAG
+    description: "Release $CI_COMMIT_TAG of components in $CI_PROJECT_PATH"

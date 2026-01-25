@@ -1,267 +1,89 @@
-# 🔐 Zero-Secret GitLab CI/CD with Azure OIDC & Key Vault
+# 🔐 Zero-Secret GitLab CI/CD: OIDC & Key Vault Sync
 
-## 🎯 Goal of this repository
+This repository demonstrates how to eliminate static secrets in GitLab by using Azure OIDC and a custom GitLab CI/CD Component to dynamically sync Azure Key Vault secrets into GitLab variables.🚀 
 
-This repository demonstrates how to build a secure, cloud-native GitLab CI/CD pipeline that:
-*   Uses OIDC authentication to connect GitLab to Azure
-*	Does not store any secret in GitLab
-*	Retrieves secrets dynamically from Azure Key Vault
-*	Makes them available to CI jobs at runtime only
-*	Implements a Zero-Trust / Zero-Secret CI/CD architecture
+## The Two Workflows
+This project showcases two ways to handle secrets:
+1. Direct OIDC Fetch (dbks_from_keyvault)
+ * How it works: The job authenticates with Azure using a short-lived OIDC token, fetches secrets via the az cli, and exports them as local environment variables.
+ * Pros: Extremely short-lived; no trace of the secret in GitLab settings.
+ * Cons: Requires installing Azure CLI and repeating login logic in every job that needs secrets.
+To do so you wil need to define an "app registration in Azure portal :
 
-Benefits:
-* ✅ GitLab never stores cloud credentials
-* ✅ No long-lived secrets
-* ✅ No secret in GitLab UI
-* ✅ No secret in the repository
-* ✅ Access is fully controlled by Azure IAM
+2. Component-Driven Sync (dbks_from_cicdvariables)
+ * How it works: A specialized GitLab Component (azkeyvault_gitlab_sync) fetches secrets from Azure and uses the GitLab API to save them as masked CI/CD variables.
+ * Pros: Downstream jobs (like Databricks) don't need Azure CLI or OIDC logic; they just use the variables.
+ * Cons: Requires a GitLab API token to perform the sync.
+ 
+ ## 🏗️ Pipeline ArchitectureExtrait de codegraph LR
+ ### Pipeline execution
+ 1. Pre-requisite : You wil need to define an "app registration" in Azure portal and give it the role "Key vault secret user". This will allow the app and later gitlab to read keyvault's secrets :
+  <p align="center">
+      <img src="img/Screenshot-azk1.png" width="500" />
+      <img src="img/Screenshot-azk2.png" width="500" />
+      <img src="img/Screenshot-azk8.png" width="500" />
+  </p>
+2. Pipeline overview: 
+  <p align="center">
+      <img src="img/Screenshot-azk3.png" width="500" />
+  </p>
+3. Prepare stage :
 
-### 📸 Pipeline Execution Proof
-> This repository cannot run on GitHub Actions because it demonstrates a GitLab OIDC flow.
-> Below are real execution screenshots from GitLab CI.
+ * azkeyvault_gitlab_sync job : 
+  Loads the secrets from Azure keyvault and uses GitLab API to create secrets in GitLab > Settings > CICD > variables .
+  This job is defined as a GitLab CI/CD component that you can find in ~/templates/azkeyvault/template.yml you will find a gitlab ci component. 
+  The details on its code is located in ~/templates/azkeyvault/docs.md
+  <p align="center">
+      <img src="img/Screenshot-azk4.png" width="500" />
+      <img src="img/Screenshot-azk5.png" width="500" />
+  </p>
 
-#### Whole pipeline 
-![Pipleine](/img/Screenshot_1.png)
+ * dbks_from_keyvault job : 
+  Loads secret from Azure keyvault and use them to access databricks context
+  <p align="center">
+      <img src="img/Screenshot-azk6.png" width="500" />
+  </p>
 
-#### ✅ Authentication using OIDC
+4. Use stage :
+ * dbks_from_cicdvariables: 
+  Uses secrets stored in GitLab > Settings > CICD > Variables
+  <p align="center">
+      <img src="img/Screenshot-azk7.png" width="500" />
+  </p>
 
-![OIDC Authentication](/img/Screenshot_2.png)
 
-#### ✅ Fetching secrets from Azure Key Vault
-
-![Fetch Secrets](/img/Screenshot_3.png)
-
-#### ✅ Use secrets (Here secret's value are displayed in the terminal, but for security you shouldn't display them)
-
-![Test 1](/img/Screenshot_4.png)
-![Test 2](/img/Screenshot_5.png)
-
-## Explanations
-### 🧠 1.What is OIDC?
-
-OIDC (OpenID Connect) is an identity federation protocol that allows:
-
-GitLab CI to prove its identity to Azure without any password, token, or secret
-
-How it works:
-*	GitLab generates a short-lived identity token during the job
-*	Azure trusts GitLab as an identity provider
-*	Azure verifies the token and allows the job to impersonate an Azure application
-*	The job receives a temporary access token valid only for this pipeline
-
-🔐 This is the same security model used by GitHub Actions, GCP Workload Identity, AWS IRSA, etc
-
-### 🏗️ 2.Azure Architecture Behind This
-
-This setup uses:
-*	✅ Azure App Registration (service principal)
-*	✅ Federated Credential (OIDC trust with GitLab)
-*	✅ Azure Key Vault
-*	✅ Azure RBAC
-
-#### Architecture flow:
+### 🧩 How to Use the Component
+The develop branch introduces the azkeyvault component. You include it in your pipeline to handle the "heavy lifting" of secret retrieval.
+```YAML
+include:
+  - component: $CI_SERVER_FQDN/$CI_PROJECT_PATH/azkeyvault@main
+    inputs:
+      image: debian:stable-slim
+      stage: prepare
+      keyvault_name: testkeyvault4tf
+      action_type: create
+      kv_list: |
+        databricks-token
+        databricks-host
 ```
-GitLab CI Job
-   │
-   │  OIDC Token
-   ▼
-Azure Entra ID (AAD)
-   │
-   │  Issues short-lived access token
-   ▼
-Azure App Registration (Service Principal)
-   │
-   │  RBAC Authorization
-   ▼
-Azure Key Vault
+## 🛠️ Job Breakdown
+
+### Manual Fetch Job
+This job demonstrates the "Hard Way"—full control, but high overhead.
+ * Stage: prepare
+ * Dependency: Azure CLI & Databricks CLI installation.
+ * Security: Secret exists only in this job's memory.
+
+### Variable-Based Job
+This job demonstrates the "Smart Way"—cleaner scripts and native masking.
+ * Stage: use
+ * Dependency: needs: [azkeyvault_gitlab_sync]
+ * Benefit: No az login required. The DATABRICKS_TOKEN is automatically available and masked by GitLab.
+ 
+## 🏁 Auto-Release Logic
+The pipeline includes a release stage that triggers when you tag the repository:
+```Bash
+git tag v1.0.0
+git push origin v1.0.0
 ```
-
-### 🧱 3.Azure Resources Created
-
-#### 3.1️⃣ Azure App Registration
-
-Used as the identity of GitLab CI.
-
-Configured with:
-*	Federated Credential:
-*	Issuer: https://gitlab.com
-*	Audience: https://gitlab.com
-*	Subject: project / branch / environment pattern
-
-This allows:
-```
-az login --service-principal --federated-token
-```
-➡️ Without any secret.
-
-#### 3.2️⃣ Azure Key Vault
-
-Stores secrets such as:
-*	Databricks token
-*	Snowflake password
-*	Storage account key
-*	Any other sensitive value
-
-⸻
-
-#### 3.3️⃣ RBAC Permissions
-
-The App Registration (service principal) has:
-*	Key Vault Secrets User (or equivalent) on the Key Vault
-
-So it can:
-*	✅ Read secrets
-*	❌ Cannot modify them
-
-⸻
-
-#### 3.4️⃣ User Permissions (for manual secret management)
-
-Your human user has:
-*	Key Vault Administrator or Owner on the Key Vault
-
-So you can:
-```
-az keyvault secret set ...
-```
-
-### 🔐 4.Key Vault Secret Naming Rules
-
-Azure Key Vault secret names must be:
-*	Lowercase
-*	Alphanumeric
-*	Dash - only
-
-✅ Valid:
-```
-databricks-token
-snowflake-password
-storage-account-key
-```
-❌ Invalid:
-```
-DATABRICKS_TOKEN
-snowflake_password
-```
-
-### 🚀 5.CI/CD Pipeline Structure
-#### Stages
-```
-stages: [.pre, prepare, test]
-```
-
-#### Jobs
-| Job                      | Purpose                                    |
-| :----------------------- | :----:                                     |
-| auth                     | Tests OIDC login to Azure                  |
-| keyvault_connexion       | Tests reading one secret                   |
-| fetch_secrets            | Fetches multiple secrets and exports them  |
-| after_keyvault_fetching  | Consumes secrets                           |
-
-
-
-### 🔑 6.How Authentication Works in CI
-
-Template:
-```
-.azure_oidc_login:
-  id_tokens:
-    GITLAB_OIDC_TOKEN:
-      aud: https://gitlab.com
-  before_script:
-    - az login --service-principal -u $AZURE_CLIENT_ID -t $AZURE_TENANT_ID --federated-token $GITLAB_OIDC_TOKEN
-```
-GitLab automatically:
-*	Generates an OIDC token
-*	Injects it into the job
-*	Azure validates it
-*	No secret is ever stored
-
-
-### 📦 7.Secret Fetching Mechanism
-
-The fetch_secrets job:
-*	Reads a mapping list:
-```
-KV_SECRETS: |
-  databricks-token:DATABRICKS_TOKEN
-  snowflake-password:SNOWFLAKE_PASSWORD
-  storage-account-key:STORAGE_ACCOUNT_KEY
-```
-*	Fetches each secret from Key Vault
-*	Writes them to a dotenv artifact:
-```
-DATABRICKS_TOKEN=...
-SNOWFLAKE_PASSWORD=...
-```
-*	Makes them available to downstream jobs as environment variables
-
-### ⚠️ 8.Security Model
-*	❌ GitLab does NOT store secrets
-*	❌ Secrets are NOT printed
-*	❌ Secrets are NOT committed
-*	✅ Secrets exist only during job execution
-*	✅ Azure remains the source of truth
-
-This is a Zero-Secret CI/CD architecture.
-
-
-### 🛠️ 9.How This Was Deployed (Manual Steps)
-
-#### 9.1️⃣ Create App Registration
-```
-az ad app create
-```
-
-#### 9.2️⃣ Create Service Principal
-```
-az ad sp create --id <appId>
-```
-
-#### 9.3️⃣ Configure Federated Credential (OIDC)
-
-In Azure Portal:
-*	App Registration → Federated credentials → Add credential
-*	Issuer: https://gitlab.com
-*	Audience: https://gitlab.com
-*	Subject: your GitLab project / branch pattern
-
-#### 9.4️⃣ Create Key Vault
-```
-az keyvault create ...
-```
-
-#### 9.5️⃣ Assign Permissions to App
-```
-az role assignment create \
-  --assignee <appId> \
-  --role "Key Vault Secrets User" \
-  --scope <keyvault>
-```
-
-#### 9.6️⃣ Assign Permissions to Yourself
-Give yourself:
-*	Key Vault Administrator or Owner
-
-#### 9.7️⃣ Create Secrets
-```
-az keyvault secret set --vault-name testkeyvault4tf --name databricks-token --value "xxx"
-```
-
-### 🏁 10.Why This Matters
-
-This pattern:
-*	Eliminates secret leaks
-*	Eliminates secret rotation problems
-*	Eliminates CI credential management
-*	Matches enterprise cloud security standards
-
-⸻
-
-### 🧭 11.Next Steps
-
-Possible improvements:
-*	Per-environment vaults (kv-dev, kv-prod)
-*	Just-in-time secret fetch per job
-*	Automatic secret validation
-*	Central CI template reuse
+This automatically publishes the component to the GitLab CI/CD Catalog, making it available for other teams in your organization to use.
